@@ -58,6 +58,7 @@ class MouvementStock(models.Model):
         ('retour_fournisseur', 'Sortie — retour fournisseur'),
         ('commande_en_ligne', 'Sortie — commande en ligne'),
         ('stock_initial', 'Stock initial'),
+        ('entree_directe', 'Entrée directe (scan)'),
     ]
     produit = models.ForeignKey('catalogue.Produit', on_delete=models.PROTECT, related_name='mouvements')
     magasin = models.ForeignKey('organisation.Magasin', on_delete=models.PROTECT, related_name='mouvements')

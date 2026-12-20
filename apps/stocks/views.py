@@ -3,6 +3,7 @@ from datetime import timedelta
 from django.db import transaction
 from django.db.models import DecimalField, ExpressionWrapper, F, Q, Sum
 from django.utils import timezone
+from django.utils.dateparse import parse_date
 from rest_framework import mixins, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -31,7 +32,8 @@ class StockViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixin, mixin
     permission_classes = [ModulePermission]
     audit_module = 'stocks'
     perm_read = ['stocks.voir', 'inventaires.effectuer']
-    perm_actions = {'ajuster': 'stocks.ajuster', 'alertes': 'stocks.voir', 'valorisation': 'stocks.voir'}
+    perm_actions = {'ajuster': 'stocks.ajuster', 'entree_rapide': 'stocks.ajuster', 'alertes': 'stocks.voir',
+                    'valorisation': 'stocks.voir'}
     filterset_fields = ['magasin', 'produit', 'produit__categorie']
     search_fields = ['produit__designation', 'produit__code', 'produit__codes_barres__code']
     ordering_fields = ['quantite', 'produit__designation', 'updated_at']
@@ -75,6 +77,72 @@ class StockViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixin, mixin
         log_action('ajustement_stock', 'stocks', produit, niveau='warning',
                    details={'magasin': magasin.nom, 'delta': str(delta), 'motif': motif})
         return Response(MouvementStockSerializer(m).data, status=201)
+
+    @action(detail=False, methods=['post'])
+    def entree_rapide(self, request):
+        """
+        Entrée de stock par scan (application mobile), sans réception fournisseur.
+        - code connu : ajoute `quantite` au stock du magasin ;
+        - code inconnu + `produit` {designation, prix_vente…} : crée le produit avec ce code-barres puis l'entrée ;
+        - code inconnu sans `produit` : 404 avec `inconnu: true` (l'application propose alors la création).
+        `quantite` est exprimée en unités du code scanné (un code de carton de 6 multiplie par 6).
+        """
+        from apps.catalogue.serializers import ProduitSerializer
+        from apps.organisation.models import Magasin
+        code = str(request.data.get('code') or '').strip()
+        if not code:
+            raise BusinessError('Code-barres obligatoire.')
+        magasin_id = request.data.get('magasin') or request.user.magasin_id
+        magasin = Magasin.objects.filter(pk=magasin_id).first() if magasin_id else None
+        if magasin is None and Magasin.objects.count() == 1:
+            magasin = Magasin.objects.first()
+        if magasin is None:
+            raise BusinessError("Aucun magasin rattaché à votre compte : précisez le magasin.")
+        quantite = dec(request.data.get('quantite') or 0)
+        if quantite <= 0:
+            raise BusinessError('La quantité doit être supérieure à zéro.')
+
+        with transaction.atomic():
+            produit, par_scan = find_by_code(code)
+            cree = False
+            if produit is None:
+                infos = request.data.get('produit')
+                if not infos:
+                    return Response({'detail': 'Produit inconnu', 'code': code, 'inconnu': True}, status=404)
+                if not request.user.has_perm_code('produits.gerer'):
+                    raise BusinessError("Vous n'êtes pas autorisé à créer des produits.", status_code=403)
+                ser = ProduitSerializer(data={**infos, 'code_barre': code, 'generer_code_barre': False},
+                                        context={'request': request})
+                ser.is_valid(raise_exception=True)
+                produit = ser.save()
+                par_scan, cree = 1, True
+                log_action('creation', 'produits', produit, details={'source': 'entree_rapide', 'code_barre': code})
+            elif not produit.actif:
+                raise BusinessError(f'« {produit} » est désactivé : réactivez-le avant de l\'approvisionner.')
+
+            total = quantite * dec(par_scan or 1)
+            prix_achat = request.data.get('prix_achat')
+            m = services.entree(
+                produit, magasin, total, 'stock_initial' if cree else 'entree_directe', user=request.user,
+                cout=dec(prix_achat) if prix_achat not in (None, '') else None,
+                reference=next_reference('ED', width=6),
+                motif=(request.data.get('motif') or 'Entrée par scan mobile').strip(),
+                numero_lot=(request.data.get('numero_lot') or '').strip(),
+                date_peremption=parse_date(str(request.data.get('date_peremption') or '')) or None,
+            )
+        log_action('entree_stock', 'stocks', produit, details={'magasin': magasin.nom, 'quantite': str(total),
+                                                               'reference': m.reference, 'cree': cree})
+        return Response({
+            'cree': cree,
+            'produit': {'id': produit.id, 'designation': produit.designation, 'code': produit.code,
+                        'prix_vente': float(produit.prix_vente), 'unite_code': getattr(produit.unite, 'code', None)},
+            'magasin': magasin.nom,
+            'quantite': float(total),
+            'par_scan': float(par_scan or 1),
+            'stock_avant': float(m.quantite_avant),
+            'stock_apres': float(m.quantite_apres),
+            'reference': m.reference,
+        }, status=201)
 
     @action(detail=False)
     def alertes(self, request):
