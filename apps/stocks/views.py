@@ -86,6 +86,8 @@ class StockViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixin, mixin
         - code inconnu + `produit` {designation, prix_vente…} : crée le produit avec ce code-barres puis l'entrée ;
         - code inconnu sans `produit` : 404 avec `inconnu: true` (l'application propose alors la création).
         `quantite` est exprimée en unités du code scanné (un code de carton de 6 multiplie par 6).
+        `quantite` = 0 est permis lors d'une création ou d'une association : le code est enregistré sans entrée.
+        `produit.quantite_par_scan` > 1 : le code scanné à la création est celui d'un carton.
         """
         from apps.catalogue.serializers import ProduitSerializer
         from apps.organisation.models import Magasin
@@ -99,8 +101,9 @@ class StockViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixin, mixin
         if magasin is None:
             raise BusinessError("Aucun magasin rattaché à votre compte : précisez le magasin.")
         quantite = dec(request.data.get('quantite') or 0)
-        if quantite <= 0:
-            raise BusinessError('La quantité doit être supérieure à zéro.')
+        if quantite < 0:
+            raise BusinessError('La quantité ne peut pas être négative.')
+        from apps.catalogue.models import CodeBarre
 
         with transaction.atomic():
             produit, par_scan = find_by_code(code)
@@ -117,10 +120,13 @@ class StockViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixin, mixin
                 par_carton = dec(assoc.get('quantite_par_scan') or 1)
                 if par_carton <= 0:
                     raise BusinessError('Le nombre d\'unités par carton doit être supérieur à zéro.')
-                from apps.catalogue.models import CodeBarre
                 from apps.catalogue.barcodes import detect_type
-                CodeBarre.objects.create(produit=produit, code=code, type=detect_type(code), principal=False,
-                                         quantite=par_carton, libelle=(assoc.get('libelle') or 'Carton')[:80])
+                unitaire = par_carton == 1
+                if unitaire:  # code de l'unité : il devient le code principal (étiquettes, caisse)
+                    produit.codes_barres.update(principal=False)
+                CodeBarre.objects.create(produit=produit, code=code, type=detect_type(code), principal=unitaire,
+                                         quantite=par_carton,
+                                         libelle=(assoc.get('libelle') or ('' if unitaire else 'Carton'))[:80])
                 associe = True
                 log_action('ajout_code_barre', 'produits', produit,
                            details={'code': code, 'quantite_par_scan': str(par_carton), 'source': 'entree_rapide'})
@@ -131,18 +137,26 @@ class StockViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixin, mixin
                     return Response({'detail': 'Produit inconnu', 'code': code, 'inconnu': True}, status=404)
                 if not request.user.has_perm_code('produits.gerer'):
                     raise BusinessError("Vous n'êtes pas autorisé à créer des produits.", status_code=403)
+                infos = dict(infos)
+                par_carton = dec(infos.pop('quantite_par_scan', None) or 1)
+                if par_carton <= 0:
+                    raise BusinessError('Le nombre d\'unités par carton doit être supérieur à zéro.')
                 ser = ProduitSerializer(data={**infos, 'code_barre': code, 'generer_code_barre': False},
                                         context={'request': request})
                 ser.is_valid(raise_exception=True)
                 produit = ser.save()
-                par_scan, cree = 1, True
+                if par_carton != 1:  # le code scanné est celui du carton
+                    CodeBarre.objects.filter(produit=produit, code=code).update(quantite=par_carton, libelle='Carton')
+                par_scan, cree = par_carton, True
                 log_action('creation', 'produits', produit, details={'source': 'entree_rapide', 'code_barre': code})
             elif not produit.actif:
                 raise BusinessError(f'« {produit} » est désactivé : réactivez-le avant de l\'approvisionner.')
 
+            if quantite == 0 and not (cree or associe):
+                raise BusinessError('La quantité doit être supérieure à zéro.')
             total = quantite * dec(par_scan or 1)
             prix_achat = request.data.get('prix_achat')
-            m = services.entree(
+            m = None if total == 0 else services.entree(
                 produit, magasin, total, 'stock_initial' if cree else 'entree_directe', user=request.user,
                 cout=dec(prix_achat) if prix_achat not in (None, '') else None,
                 reference=next_reference('ED', width=6),
@@ -150,8 +164,11 @@ class StockViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixin, mixin
                 numero_lot=(request.data.get('numero_lot') or '').strip(),
                 date_peremption=parse_date(str(request.data.get('date_peremption') or '')) or None,
             )
-        log_action('entree_stock', 'stocks', produit, details={'magasin': magasin.nom, 'quantite': str(total),
-                                                               'reference': m.reference, 'cree': cree, 'associe': associe})
+        actuel = services.stock_disponible(produit, magasin.id)
+        if m is not None:
+            log_action('entree_stock', 'stocks', produit, details={'magasin': magasin.nom, 'quantite': str(total),
+                                                                   'reference': m.reference, 'cree': cree,
+                                                                   'associe': associe})
         return Response({
             'cree': cree,
             'associe': associe,
@@ -160,9 +177,9 @@ class StockViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixin, mixin
             'magasin': magasin.nom,
             'quantite': float(total),
             'par_scan': float(par_scan or 1),
-            'stock_avant': float(m.quantite_avant),
-            'stock_apres': float(m.quantite_apres),
-            'reference': m.reference,
+            'stock_avant': float(m.quantite_avant if m else actuel),
+            'stock_apres': float(m.quantite_apres if m else actuel),
+            'reference': m.reference if m else None,
         }, status=201)
 
     @action(detail=False)
