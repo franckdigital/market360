@@ -55,7 +55,7 @@ class BonCommandeViewSet(ScopedViewSet):
     perm_write = 'achats.gerer'
     perm_actions = {'valider': 'achats.valider', 'rejeter': 'achats.valider', 'annuler': 'achats.annuler',
                     'soumettre': 'achats.gerer', 'envoyer': 'achats.gerer', 'pdf': ['achats.voir', 'receptions.effectuer'],
-                    'receptionner': 'receptions.effectuer', 'suggestions': 'achats.gerer'}
+                    'receptionner': 'receptions.effectuer', 'suggestions': ['achats.voir', 'achats.gerer', 'stocks.voir']}
     filterset_fields = ['statut', 'fournisseur', 'magasin']
     search_fields = ['reference', 'fournisseur__raison_sociale']
     export_fields = [('reference', 'Référence'), ('fournisseur.raison_sociale', 'Fournisseur'),
