@@ -184,6 +184,72 @@ def supervisor_verify_view(request):
 
 
 @api_view(['GET'])
+def responsables_view(request):
+    """
+    Responsables habilités pour une autorisation (liste déroulante des formulaires d'annulation, de remise…).
+    ?permission=ventes.annuler (défaut) · seuls les comptes actifs du magasin, avec indication du code PIN.
+    """
+    perm = request.query_params.get('permission') or 'ventes.annuler'
+    if perm not in {'ventes.annuler', 'ventes.autoriser', 'ventes.rembourser', 'paiements.validation_manuelle',
+                    'caisse.ouvrir'}:
+        perm = 'ventes.annuler'
+    u = request.user
+    mag = None if u.has_perm_code('multi_magasin') else u.magasin_id
+    out = []
+    for r in User.objects.filter(is_active=True).select_related('role'):
+        if r.pk == u.pk or not r.has_perm_code(perm):
+            continue
+        if mag and r.magasin_id not in (None, mag) and not r.has_perm_code('multi_magasin'):
+            continue
+        out.append({'id': r.pk, 'username': r.username, 'nom': str(r), 'role': r.role.nom if r.role else
+                    ('Administrateur' if r.is_superuser else ''), 'has_pin': bool(r.pin_hash)})
+    return Response(sorted(out, key=lambda x: (not x['has_pin'], x['nom'])))
+
+
+# Droits de caisse qu'un administrateur peut accorder individuellement (Paramètres › Autorisations de caisse)
+DROITS_CAISSE = [
+    ('ventes.annuler', 'Annuler une vente sans responsable'),
+    ('ventes.autoriser', 'Autoriser remises et annulations des autres (responsable de caisse)'),
+    ('ventes.rembourser', 'Faire un retour / remboursement'),
+    ('ventes.remise', 'Accorder des remises'),
+    ('caisse.valider_cloture', 'Reprendre une caisse et valider les clôtures'),
+]
+
+
+@api_view(['GET', 'POST'])
+@permission_classes([Can.code('admin.utilisateurs', 'admin.parametres')])
+def autorisations_caisse_view(request):
+    """
+    GET  : personnel de caisse et droits accordés individuellement.
+    POST : {user, permission, accorde: true|false} — tracé dans le journal d'audit.
+    """
+    codes = dict(DROITS_CAISSE)
+    if request.method == 'POST':
+        user = User.objects.filter(pk=request.data.get('user')).first()
+        code = request.data.get('permission')
+        if not user or code not in codes:
+            from apps.core.exceptions import BusinessError
+            raise BusinessError('Utilisateur ou autorisation invalide.')
+        extra = [c for c in (user.permissions_supplementaires or []) if c != code]
+        if request.data.get('accorde'):
+            extra.append(code)
+        user.permissions_supplementaires = extra
+        user.save(update_fields=['permissions_supplementaires'])
+        log_action('autorisation_individuelle_' + ('accordee' if request.data.get('accorde') else 'retiree'),
+                   'administration', user, niveau='warning', details={'permission': code, 'libelle': codes[code]})
+    gens = [u for u in User.objects.filter(is_active=True).select_related('role', 'magasin')
+            if u.has_perm_code('ventes.vendre') and not u.is_superuser]
+    return Response({
+        'droits': [{'code': c, 'libelle': l} for c, l in DROITS_CAISSE],
+        'utilisateurs': [{
+            'id': u.pk, 'nom': str(u), 'username': u.username, 'role': u.role.nom if u.role else '',
+            'magasin': u.magasin.nom if u.magasin else '', 'has_pin': bool(u.pin_hash),
+            'par_role': [c for c in codes if c in u.permissions_role or '*' in u.permissions_role],
+            'accordes': [c for c in (u.permissions_supplementaires or []) if c in codes],
+        } for u in gens]})
+
+
+@api_view(['GET'])
 def permissions_catalog_view(request):
     return Response([{'groupe': g, 'permissions': [{'code': c, 'label': l} for c, l in perms]}
                      for g, perms in CATALOG])

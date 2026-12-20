@@ -32,6 +32,8 @@ class User(AbstractUser):
     must_change_password = models.BooleanField(default=False)
     failed_attempts = models.PositiveSmallIntegerField(default=0)
     locked_until = models.DateTimeField(null=True, blank=True)
+    permissions_supplementaires = models.JSONField(
+        default=list, blank=True, help_text='Droits accordés individuellement, en plus de ceux du rôle')
 
     class Meta:
         ordering = ['first_name', 'last_name']
@@ -42,6 +44,14 @@ class User(AbstractUser):
     # ── Autorisations ──
     @property
     def permission_codes(self):
+        if self.is_superuser:
+            return ['*']
+        perms = list(self.role.permissions) if self.role else []
+        return perms + [p for p in (self.permissions_supplementaires or []) if p not in perms]
+
+    @property
+    def permissions_role(self):
+        """Droits du seul rôle (sans les autorisations individuelles)."""
         if self.is_superuser:
             return ['*']
         return list(self.role.permissions) if self.role else []
@@ -98,3 +108,25 @@ class AuditLog(models.Model):
 
     def __str__(self):
         return f'{self.created_at:%d/%m/%Y %H:%M} {self.action} {self.objet_repr}'
+
+
+class Notification(models.Model):
+    """Notification adressée à un utilisateur (annulation de vente, reprise de caisse…), affichée par la cloche."""
+    NIVEAUX = [('info', 'Information'), ('warning', 'Attention'), ('critique', 'Critique')]
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='notifications')
+    titre = models.CharField(max_length=150)
+    message = models.CharField(max_length=500)
+    niveau = models.CharField(max_length=10, choices=NIVEAUX, default='info')
+    categorie = models.CharField(max_length=40, blank=True, help_text='ex. annulation_vente, reprise_caisse')
+    lien = models.CharField(max_length=255, blank=True)
+    objet_type = models.CharField(max_length=80, blank=True)
+    objet_id = models.CharField(max_length=40, blank=True)
+    lue_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['user', 'lue_at'])]
+
+    def __str__(self):
+        return f'{self.user} · {self.titre}'

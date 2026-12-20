@@ -10,6 +10,10 @@ class SessionCaisseSerializer(serializers.ModelSerializer):
     caissier_nom = NomField(source='caissier')
     statut_display = serializers.CharField(source='get_statut_display', read_only=True)
     valide_par_nom = NomField(source='cloture_validee_par', default=None)
+    fermee_par_nom = NomField(source='fermee_par', default=None)
+    mode_fermeture_display = serializers.CharField(source='get_mode_fermeture_display', read_only=True)
+    precedente_reference = serializers.CharField(source='session_precedente.reference', read_only=True, default=None)
+    precedente_caissier = NomField(source='session_precedente.caissier', default=None)
     nb_ventes = serializers.SerializerMethodField()
     total_ventes = serializers.SerializerMethodField()
 

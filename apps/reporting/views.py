@@ -352,7 +352,26 @@ def notifications(request):
         add('conges', 'Demandes de congé', f'{n} demande(s) à traiter', 'info', '/rh/conges', n)
     if u.must_change_password:
         add('pwd', 'Sécurité', 'Changez votre mot de passe provisoire', 'danger', '/profil', 1)
-    return Response({'total': sum(i['count'] for i in items), 'items': items})
+    # Événements adressés personnellement (annulations de vente, reprises de caisse…) : temps réel par la cloche
+    from apps.accounts.models import Notification
+    evts = Notification.objects.filter(user=u)
+    non_lues = evts.filter(lue_at__isnull=True).count()
+    evenements = [{'id': n.pk, 'titre': n.titre, 'message': n.message, 'niveau': n.niveau, 'categorie': n.categorie,
+                   'lien': n.lien, 'lue': n.lue_at is not None, 'created_at': n.created_at} for n in evts[:30]]
+    return Response({'total': sum(i['count'] for i in items) + non_lues, 'items': items,
+                     'evenements': evenements, 'non_lues': non_lues})
+
+
+@api_view(['POST'])
+def notifications_lire(request):
+    """Marque des notifications comme lues : {ids: [...]} ou toutes si ids est absent."""
+    from apps.accounts.models import Notification
+    qs = Notification.objects.filter(user=request.user, lue_at__isnull=True)
+    ids = request.data.get('ids')
+    if ids:
+        qs = qs.filter(pk__in=ids)
+    n = qs.update(lue_at=timezone.now())
+    return Response({'lues': n})
 
 
 # ═══════════════════════════════ ASSISTANT ═══════════════════════════════

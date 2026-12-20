@@ -91,14 +91,21 @@ def rapport_session(session):
 
 
 @transaction.atomic
-def fermer_session(session, user, especes_comptees, billetage=None, observations='', justification=''):
+def fermer_session(session, user, especes_comptees, billetage=None, observations='', justification='',
+                   mode='normale', session_suivante=None):
     session = SessionCaisse.objects.select_for_update().get(pk=session.pk)
     if session.statut != 'ouverte':
         raise BusinessError('Cette session est déjà fermée.')
-    if session.caissier_id != user.id and not user.has_perm_code('caisse.valider_cloture'):
+    if mode == 'normale' and session.caissier_id != user.id and not user.has_perm_code('caisse.valider_cloture'):
         raise BusinessError("Seul le caissier de la session ou un responsable peut la fermer.", status_code=403)
-    if Vente.objects.filter(session=session, statut='attente_paiement').exists():
+    attentes = Vente.objects.filter(session=session, statut='attente_paiement')
+    if session_suivante is not None:
+        # Relève / reprise : les paiements Mobile Money en cours suivent la caisse
+        attentes.update(session=session_suivante)
+    elif attentes.exists():
         raise BusinessError('Des paiements Mobile Money sont encore en attente : finalisez-les ou annulez-les.')
+    session.mode_fermeture = mode
+    session.fermee_par = user
     session.statut = 'fermee'
     session.fermeture_at = timezone.now()
     session.especes_comptees = money(especes_comptees)
@@ -114,8 +121,87 @@ def fermer_session(session, user, especes_comptees, billetage=None, observations
     from apps.organisation.models import Parametres
     niveau = 'warning' if abs(session.ecart_especes) > Parametres.get().tolerance_ecart_caisse else 'info'
     log_action('fermeture_caisse', 'ventes', session, niveau=niveau,
-               details={'especes_comptees': str(session.especes_comptees), 'ecart': str(session.ecart_especes)})
+               details={'especes_comptees': str(session.especes_comptees), 'ecart': str(session.ecart_especes),
+                        'mode': mode, 'caissier': str(session.caissier), 'fermee_par': str(user)})
     return session
+
+
+def _controle_entrant(caisse, entrant, sortant_id):
+    if entrant.pk == sortant_id:
+        raise BusinessError('La caissière qui prend le relais doit être une autre personne.')
+    if not (entrant.has_perm_code('caisse.ouvrir') and entrant.has_perm_code('ventes.vendre')):
+        raise BusinessError(f'{entrant} n\'est pas habilité(e) à tenir une caisse.', status_code=403)
+    if not entrant.has_perm_code('multi_magasin') and entrant.magasin_id and entrant.magasin_id != caisse.magasin_id:
+        raise BusinessError(f'{entrant} n\'est pas rattaché(e) au magasin de cette caisse.', status_code=403)
+    autre = SessionCaisse.objects.filter(caissier=entrant, statut='ouverte').first()
+    if autre:
+        raise BusinessError(f'{entrant} a déjà une session ouverte ({autre.caisse.nom}) : elle doit d\'abord la fermer.')
+
+
+def _nouvelle_session(caisse, caissier, fond, precedente):
+    return SessionCaisse.objects.create(
+        reference=next_reference(f'SC{caisse.code}', daily=True), caisse=caisse, magasin=caisse.magasin,
+        caissier=caissier, fond_initial=money(fond), session_precedente=precedente)
+
+
+@transaction.atomic
+def passer_relais(session, user, entrant_payload, especes_comptees, billetage=None, observations=''):
+    """
+    Relève : la caissière en poste (ou un responsable) remet la caisse à une collègue présente.
+    Les espèces sont comptées ensemble ; la collègue confirme avec son identifiant + code PIN / mot de passe.
+    La session sortante est fermée (en attente de validation) et une nouvelle session s'ouvre avec ce fond.
+    """
+    from apps.accounts.services import verify_credentials
+    session = SessionCaisse.objects.select_for_update().select_related('caisse').get(pk=session.pk)
+    if session.statut != 'ouverte':
+        raise BusinessError('Cette session est déjà fermée.')
+    if session.caissier_id != user.id and not user.has_perm_code('caisse.valider_cloture'):
+        raise BusinessError('Seule la caissière en poste ou un responsable peut passer le relais.', status_code=403)
+    entrant = verify_credentials(entrant_payload, f'relève {session.caisse.nom}', session)
+    _controle_entrant(session.caisse, entrant, session.caissier_id)
+    nouvelle = _nouvelle_session(session.caisse, entrant, especes_comptees, session)
+    fermer_session(session, user, especes_comptees, billetage, observations, mode='releve', session_suivante=nouvelle)
+    log_action('releve_caisse', 'ventes', nouvelle, niveau='warning', details={
+        'caisse': session.caisse.nom, 'sortante': str(session.caissier), 'entrante': str(entrant),
+        'session_sortante': session.reference, 'session_entrante': nouvelle.reference,
+        'especes_transmises': str(nouvelle.fond_initial), 'ecart': str(SessionCaisse.objects.get(pk=session.pk).ecart_especes)})
+    return nouvelle
+
+
+@transaction.atomic
+def reprendre_caisse(caisse, user, superviseur, especes_comptees, billetage=None, motif=''):
+    """
+    Reprise : la caissière en poste est indisponible (absente, malade…). Une collègue reprend sa caisse
+    avec l'autorisation d'un responsable ; le tiroir est compté, la session absente est fermée.
+    """
+    from apps.accounts.notifications import notifier_responsables
+    from apps.accounts.services import authorize_supervisor
+    if not motif or len(motif.strip()) < 3:
+        raise BusinessError('Le motif de la reprise est obligatoire (ex. caissière malade).')
+    session = SessionCaisse.objects.select_for_update().select_related('caisse', 'caissier').filter(
+        caisse=caisse, statut='ouverte').first()
+    if session is None:
+        raise BusinessError(f'{caisse.nom} n\'a pas de session ouverte : ouvrez-la normalement.')
+    if session.caissier_id == user.id:
+        raise BusinessError('Cette caisse est déjà la vôtre.')
+    autorise = user if user.has_perm_code('caisse.valider_cloture') else authorize_supervisor(
+        superviseur, 'ventes.autoriser', f'reprise {caisse.nom} ({session.caissier})', session)
+    _controle_entrant(caisse, user, session.caissier_id)
+    nouvelle = _nouvelle_session(caisse, user, especes_comptees, session)
+    fermer_session(session, user, especes_comptees, billetage, f'Reprise par {user} : {motif}', mode='reprise',
+                   session_suivante=nouvelle)
+    ecart = SessionCaisse.objects.get(pk=session.pk).ecart_especes
+    log_action('reprise_caisse', 'ventes', nouvelle, niveau='critique', details={
+        'caisse': caisse.nom, 'caissiere_absente': str(session.caissier), 'reprise_par': str(user),
+        'autorise_par': str(autorise), 'motif': motif, 'session_fermee': session.reference,
+        'session_ouverte': nouvelle.reference, 'especes_comptees': str(nouvelle.fond_initial), 'ecart': str(ecart)})
+    notifier_responsables(
+        f'Reprise de caisse · {caisse.nom}',
+        f'{user} a repris la caisse de {session.caissier} ({motif}). Espèces comptées : {nouvelle.fond_initial:.0f} FCFA, '
+        f'écart {ecart:+.0f} FCFA. Autorisé par {autorise}.',
+        categorie='reprise_caisse', niveau='critique', lien='/ventes/sessions', obj=session,
+        magasin_id=caisse.magasin_id, exclure={user.pk})
+    return nouvelle
 
 
 @transaction.atomic
@@ -445,9 +531,28 @@ def abandonner_vente(vente, user, motif=''):
     return vente
 
 
+def mode_annulation(vente, user):
+    """
+    Qui doit autoriser l'annulation de cette vente ?
+      'droit'       : l'utilisateur a le droit d'annuler (rôle ou autorisation individuelle donnée par l'admin) ;
+      'seuil'       : petite annulation récente, permise sans responsable par les paramètres ;
+      'responsable' : un responsable doit valider (choisi dans la liste, code PIN ou mot de passe).
+    """
+    from apps.organisation.models import Parametres
+    if user.has_perm_code('ventes.annuler'):
+        return 'droit'
+    p = Parametres.get()
+    if p.annulation_libre_montant and vente.total_ttc <= p.annulation_libre_montant \
+            and (not p.annulation_libre_delai
+                 or timezone.now() - (vente.validated_at or vente.created_at) <= timedelta(minutes=p.annulation_libre_delai)) \
+            and (not p.annulation_libre_propres_ventes or vente.caissier_id == user.id):
+        return 'seuil'
+    return 'responsable'
+
+
 @transaction.atomic
 def annuler_vente(vente, user, motif, superviseur=None):
-    """Annulation d'une vente validée : autorisation responsable, motif, contre-passation complète."""
+    """Annulation d'une vente validée : autorisation (selon le mode), motif, contre-passation complète."""
     from apps.clients.services import mouvement_points
     from apps.paiements.models import TransactionMobileMoney
     from apps.stocks.services import mouvement
@@ -460,7 +565,8 @@ def annuler_vente(vente, user, motif, superviseur=None):
         raise BusinessError('La caisse de cette vente est clôturée : effectuez un retour/remboursement.')
     if vente.retours.exists():
         raise BusinessError('Cette vente a déjà fait l’objet de retours : annulation impossible.')
-    autorise = user if user.has_perm_code('ventes.annuler') else authorize_supervisor(
+    mode = mode_annulation(vente, user)
+    autorise = user if mode in ('droit', 'seuil') else authorize_supervisor(
         superviseur, 'ventes.annuler', f'annulation vente {vente.numero}', vente)
     for l in vente.lignes.select_related('produit'):
         mouvement(l.produit, vente.magasin, l.quantite, 'annulation_vente', user=user, reference=vente.numero,
@@ -489,8 +595,23 @@ def annuler_vente(vente, user, motif, superviseur=None):
     from apps.comptabilite.services import ecriture_annulation_vente, safe_ecriture
     safe_ecriture(ecriture_annulation_vente, vente)
     log_action('annulation_vente', 'ventes', vente, niveau='critique', details={
-        'motif': motif, 'montant': str(vente.total_ttc), 'autorise_par': str(autorise), 'caissier': str(vente.caissier)})
+        'motif': motif, 'montant': str(vente.total_ttc), 'autorise_par': str(autorise), 'caissier': str(vente.caissier),
+        'annulee_par': str(user), 'mode_autorisation': mode, 'session': getattr(vente.session, 'reference', ''),
+        'caisse': getattr(vente.caisse, 'nom', '')})
+    from apps.accounts.notifications import notifier_responsables
+    libelle_mode = {'droit': 'droit d\'annulation', 'seuil': 'petit montant, sans responsable',
+                    'responsable': f'autorisée par {autorise}'}[mode]
+    notifier_responsables(
+        f'Annulation de vente · {vente.numero}',
+        f'{fcfa_txt(vente.total_ttc)} annulée par {user}'
+        f'{" (" + vente.caisse.nom + ")" if vente.caisse_id else ""} — {libelle_mode}. Motif : {motif}',
+        categorie='annulation_vente', niveau='critique', lien='/ventes/historique', obj=vente,
+        magasin_id=vente.magasin_id, exclure={user.pk})
     return vente
+
+
+def fcfa_txt(v):
+    return f'{float(v):,.0f} FCFA'.replace(',', ' ')
 
 
 @transaction.atomic

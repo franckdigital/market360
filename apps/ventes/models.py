@@ -14,6 +14,8 @@ class SessionCaisse(models.Model):
     """Session d'un caissier sur un poste de caisse : de l'ouverture à la clôture validée."""
     STATUTS = [('ouverte', 'Ouverte'), ('fermee', 'Fermée — en attente de validation'),
                ('cloturee', 'Clôturée (définitive)')]
+    MODES_FERMETURE = [('normale', 'Fermeture normale'), ('releve', 'Relève (passage à une autre caissière)'),
+                       ('reprise', 'Reprise par une autre caissière (caissière indisponible)')]
     reference = models.CharField(max_length=30, unique=True)
     caisse = models.ForeignKey('organisation.Caisse', on_delete=models.PROTECT, related_name='sessions')
     magasin = models.ForeignKey('organisation.Magasin', on_delete=models.PROTECT, related_name='sessions_caisse')
@@ -32,6 +34,12 @@ class SessionCaisse(models.Model):
     cloture_validee_par = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
                                             related_name='+')
     cloturee_at = models.DateTimeField(null=True, blank=True)
+    # Rotation des caissières
+    mode_fermeture = models.CharField(max_length=10, choices=MODES_FERMETURE, default='normale')
+    fermee_par = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+                                   related_name='+')
+    session_precedente = models.OneToOneField('self', null=True, blank=True, on_delete=models.SET_NULL,
+                                              related_name='session_suivante')
 
     class Meta:
         ordering = ['-ouverture_at']

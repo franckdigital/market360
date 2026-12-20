@@ -23,5 +23,7 @@ urlpatterns = [
     path('mfa/disable/', views.mfa_disable_view),
     path('superviseur/verify/', views.supervisor_verify_view),
     path('permissions/', views.permissions_catalog_view),
+    path('responsables/', views.responsables_view),
+    path('autorisations-caisse/', views.autorisations_caisse_view),
     path('', include(router.urls)),
 ]

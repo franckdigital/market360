@@ -11,6 +11,25 @@ def find_user(login):
     return User.objects.filter(Q(username__iexact=login) | Q(email__iexact=login)).first()
 
 
+def verify_credentials(payload, motif_action='identification', obj=None):
+    """Vérifie l'identité d'un utilisateur présent au poste (login + code PIN ou mot de passe), sans exiger de droit."""
+    if not payload or not payload.get('login'):
+        raise BusinessError('Identifiant obligatoire.', code='identification_requise')
+    user = find_user(payload['login'])
+    ok = False
+    if user and user.is_active:
+        if payload.get('pin'):
+            ok = user.check_pin(str(payload['pin']))
+        elif payload.get('password'):
+            ok = authenticate(username=user.username, password=payload['password']) is not None
+    if not ok:
+        log_action('identification_refusee', 'securite', obj, details={'login': payload.get('login'), 'action': motif_action},
+                   niveau='warning')
+        raise BusinessError('Identifiant, code PIN ou mot de passe incorrect.', code='identification_invalide',
+                            status_code=403)
+    return user
+
+
 def authorize_supervisor(payload, perm, motif_action='autorisation', obj=None):
     """
     Vérifie l'autorisation d'un responsable habilité (login + mot de passe ou code PIN).

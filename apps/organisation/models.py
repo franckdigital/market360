@@ -33,6 +33,13 @@ class Parametres(models.Model):
     tolerance_ecart_caisse = models.PositiveIntegerField(default=500)
     alerte_peremption_jours = models.PositiveIntegerField(default=30)
     autoriser_stock_negatif = models.BooleanField(default=True)
+    # Annulation de vente : annulation directe par la caissière (sans responsable) pour les petits montants récents
+    annulation_libre_montant = models.PositiveIntegerField(
+        'Montant max. annulable sans responsable (FCFA)', default=0, help_text='0 = toujours un responsable')
+    annulation_libre_delai = models.PositiveIntegerField(
+        'Délai max. après la vente (minutes)', default=15, help_text='0 = sans limite de délai')
+    annulation_libre_propres_ventes = models.BooleanField(
+        'Uniquement ses propres ventes', default=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

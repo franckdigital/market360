@@ -26,7 +26,9 @@ class SessionCaisseViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixi
     perm_actions = {'ouvrir': 'caisse.ouvrir', 'courante': ['caisse.ouvrir', 'ventes.vendre'],
                     'fermer': ['caisse.ouvrir', 'caisse.valider_cloture'], 'valider_cloture': 'caisse.valider_cloture',
                     'rapport': ['caisse.ouvrir', 'ventes.voir', 'caisse.valider_cloture'],
-                    'pdf': ['caisse.ouvrir', 'ventes.voir', 'caisse.valider_cloture']}
+                    'pdf': ['caisse.ouvrir', 'ventes.voir', 'caisse.valider_cloture'],
+                    'relais': ['caisse.ouvrir', 'caisse.valider_cloture'], 'reprendre': 'caisse.ouvrir',
+                    'journal': ['caisse.ouvrir', 'ventes.voir', 'caisse.valider_cloture', 'audit.voir']}
     filterset_fields = {'statut': ['exact'], 'caisse': ['exact'], 'caissier': ['exact'], 'magasin': ['exact'],
                         'ouverture_at': ['date__gte', 'date__lte', 'date']}
     search_fields = ['reference', 'caissier__first_name', 'caissier__last_name']
@@ -74,6 +76,44 @@ class SessionCaisseViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixi
         return Response(SessionCaisseSerializer(s).data)
 
     @action(detail=True, methods=['post'])
+    def relais(self, request, pk=None):
+        """Relève : la caisse passe à une collègue présente (qui confirme avec son PIN ou mot de passe)."""
+        s = services.passer_relais(self.get_object(), request.user, request.data.get('entrant'),
+                                   request.data.get('especes_comptees') or 0, request.data.get('billetage'),
+                                   request.data.get('observations', ''))
+        return Response(SessionCaisseSerializer(s).data, status=201)
+
+    @action(detail=False, methods=['post'])
+    def reprendre(self, request):
+        """Reprise d'une caisse dont la caissière est indisponible (autorisation responsable + motif)."""
+        from apps.organisation.models import Caisse
+        caisse = Caisse.objects.filter(pk=request.data.get('caisse')).first()
+        if not caisse:
+            raise BusinessError('Sélectionnez une caisse.')
+        if not request.user.has_perm_code('multi_magasin') and request.user.magasin_id and \
+                caisse.magasin_id != request.user.magasin_id:
+            raise BusinessError("Cette caisse n'appartient pas à votre magasin.", status_code=403)
+        s = services.reprendre_caisse(caisse, request.user, request.data.get('superviseur'),
+                                      request.data.get('especes_comptees') or 0, request.data.get('billetage'),
+                                      (request.data.get('motif') or '').strip())
+        return Response(SessionCaisseSerializer(s).data, status=201)
+
+    @action(detail=True)
+    def journal(self, request, pk=None):
+        """Traçabilité de la session : ouverture, relève/reprise, ventes annulées, autorisations, fermeture."""
+        from django.db.models import Q
+        from apps.accounts.models import AuditLog
+        from apps.accounts.serializers import AuditLogSerializer
+        s = self.get_object()
+        ids_sessions = [str(x) for x in filter(None, [s.pk, s.session_precedente_id,
+                                                       getattr(getattr(s, 'session_suivante', None), 'pk', None)])]
+        ids_ventes = [str(v) for v in s.ventes.values_list('pk', flat=True)]
+        logs = AuditLog.objects.select_related('user').filter(
+            Q(objet_type='SessionCaisse', objet_id__in=ids_sessions) | Q(objet_type='Vente', objet_id__in=ids_ventes)
+        ).order_by('-created_at')[:300]
+        return Response(AuditLogSerializer(logs, many=True).data)
+
+    @action(detail=True, methods=['post'])
     def valider_cloture(self, request, pk=None):
         s = services.valider_cloture(self.get_object(), request.user, request.data.get('observations', ''))
         return Response(SessionCaisseSerializer(s).data)
@@ -111,7 +151,7 @@ class VenteViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixin, mixin
     perm_read = ['ventes.voir', 'ventes.vendre']
     perm_actions = {'checkout': 'ventes.vendre', 'calculer': 'ventes.vendre', 'statut_paiement': 'ventes.vendre',
                     'mettre_en_attente': 'ventes.vendre', 'reprendre': 'ventes.vendre', 'abandonner': 'ventes.vendre',
-                    'annuler': ['ventes.vendre', 'ventes.annuler'], 'retour': ['ventes.vendre', 'ventes.rembourser'],
+                    'annuler': ['ventes.vendre', 'ventes.annuler'], 'annulation_info': ['ventes.vendre', 'ventes.annuler'], 'retour': ['ventes.vendre', 'ventes.rembourser'],
                     'ticket': ['ventes.voir', 'ventes.vendre'], 'reimprimer': ['ventes.voir', 'ventes.vendre'],
                     'synchroniser': 'ventes.vendre', 'en_attente': 'ventes.vendre'}
     filterset_fields = {'statut': ['exact', 'in'], 'caisse': ['exact'], 'caissier': ['exact'], 'client': ['exact'],
@@ -181,6 +221,15 @@ class VenteViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixin, mixin
     def abandonner(self, request, pk=None):
         v = services.abandonner_vente(self.get_object(), request.user, request.data.get('motif', ''))
         return Response(VenteSerializer(v).data)
+
+    @action(detail=True)
+    def annulation_info(self, request, pk=None):
+        """Indique à l'écran quelle autorisation demander avant d'annuler (droit, petit montant ou responsable)."""
+        v = self.get_object()
+        from apps.organisation.models import Parametres
+        p = Parametres.get()
+        return Response({'mode': services.mode_annulation(v, request.user), 'montant': float(v.total_ttc),
+                         'seuil_montant': p.annulation_libre_montant, 'seuil_delai': p.annulation_libre_delai})
 
     @action(detail=True, methods=['post'])
     def annuler(self, request, pk=None):
@@ -317,7 +366,20 @@ def scan_session_create(request):
 
 @api_view(['POST'])
 def scan_session_join(request):
-    s = services.scan_session_active(request.data.get('code'))
+    caisse_id = request.data.get('caisse')
+    if caisse_id:
+        # QR code fixe collé sur la caisse : on retrouve l'appairage actif du poste
+        qs = ScanSession.objects.filter(caisse_id=caisse_id, contexte='caisse', actif=True,
+                                        expires_at__gt=timezone.now()).select_related('user', 'caisse')
+        s = qs.filter(user=request.user).order_by('-created_at').first() or qs.order_by('-created_at').first()
+        if not s:
+            return Response({'detail': "Cette caisse n'est pas ouverte : ouvrez la session sur le poste de caisse, "
+                                       "puis scannez de nouveau ce QR code."}, status=404)
+        if s.user_id != request.user.id and not user_can(request.user, 'ventes.autoriser'):
+            return Response({'detail': f'{s.caisse.nom} est tenue par {s.user} : connectez-vous sur le téléphone '
+                                       f'avec ce compte.'}, status=403)
+    else:
+        s = services.scan_session_active(request.data.get('code'))
     if not s:
         return Response({'detail': "Code d'appairage invalide ou expiré."}, status=404)
     if s.user_id != request.user.id and not user_can(request.user, 'ventes.autoriser'):
