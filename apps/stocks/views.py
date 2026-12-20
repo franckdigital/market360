@@ -105,6 +105,26 @@ class StockViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixin, mixin
         with transaction.atomic():
             produit, par_scan = find_by_code(code)
             cree = False
+            associe = False
+            if produit is None and request.data.get('associer'):
+                # Code inconnu (ex. carton) rattaché à un produit existant, avec sa quantité par scan
+                if not request.user.has_perm_code('produits.gerer'):
+                    raise BusinessError("Vous n'êtes pas autorisé à modifier les codes-barres.", status_code=403)
+                assoc = request.data['associer']
+                produit = Produit.objects.filter(pk=assoc.get('produit'), actif=True).first()
+                if produit is None:
+                    raise BusinessError('Produit à associer introuvable ou désactivé.')
+                par_carton = dec(assoc.get('quantite_par_scan') or 1)
+                if par_carton <= 0:
+                    raise BusinessError('Le nombre d\'unités par carton doit être supérieur à zéro.')
+                from apps.catalogue.models import CodeBarre
+                from apps.catalogue.barcodes import detect_type
+                CodeBarre.objects.create(produit=produit, code=code, type=detect_type(code), principal=False,
+                                         quantite=par_carton, libelle=(assoc.get('libelle') or 'Carton')[:80])
+                associe = True
+                log_action('ajout_code_barre', 'produits', produit,
+                           details={'code': code, 'quantite_par_scan': str(par_carton), 'source': 'entree_rapide'})
+                produit, par_scan = find_by_code(code)
             if produit is None:
                 infos = request.data.get('produit')
                 if not infos:
@@ -131,9 +151,10 @@ class StockViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixin, mixin
                 date_peremption=parse_date(str(request.data.get('date_peremption') or '')) or None,
             )
         log_action('entree_stock', 'stocks', produit, details={'magasin': magasin.nom, 'quantite': str(total),
-                                                               'reference': m.reference, 'cree': cree})
+                                                               'reference': m.reference, 'cree': cree, 'associe': associe})
         return Response({
             'cree': cree,
+            'associe': associe,
             'produit': {'id': produit.id, 'designation': produit.designation, 'code': produit.code,
                         'prix_vente': float(produit.prix_vente), 'unite_code': getattr(produit.unite, 'code', None)},
             'magasin': magasin.nom,
