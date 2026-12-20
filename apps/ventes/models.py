@@ -185,6 +185,8 @@ class ScanSession(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='scan_sessions')
     caisse = models.ForeignKey('organisation.Caisse', null=True, blank=True, on_delete=models.SET_NULL)
     contexte = models.CharField(max_length=20, default='caisse')
+    # Collègues autorisés (par la caissière en poste ou un responsable) à scanner pour cette caisse
+    invites = models.JSONField(default=list, blank=True)
     actif = models.BooleanField(default=True)
     telephone_connecte_at = models.DateTimeField(null=True, blank=True)
     dernier_scan_at = models.DateTimeField(null=True, blank=True)

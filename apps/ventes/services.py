@@ -144,6 +144,37 @@ def _nouvelle_session(caisse, caissier, fond, precedente):
         caissier=caissier, fond_initial=money(fond), session_precedente=precedente)
 
 
+def _relais(session, ferme_par, entrant, especes_comptees, billetage, observations, origine):
+    _controle_entrant(session.caisse, entrant, session.caissier_id)
+    nouvelle = _nouvelle_session(session.caisse, entrant, especes_comptees, session)
+    fermer_session(session, ferme_par, especes_comptees, billetage, observations, mode='releve', session_suivante=nouvelle)
+    log_action('releve_caisse', 'ventes', nouvelle, niveau='warning', details={
+        'caisse': session.caisse.nom, 'sortante': str(session.caissier), 'entrante': str(entrant),
+        'session_sortante': session.reference, 'session_entrante': nouvelle.reference, 'origine': origine,
+        'especes_transmises': str(nouvelle.fond_initial), 'ecart': str(SessionCaisse.objects.get(pk=session.pk).ecart_especes)})
+    return nouvelle
+
+
+@transaction.atomic
+def prendre_relais(caisse, entrant, sortante_payload, especes_comptees, billetage=None, observations=''):
+    """
+    Relève demandée par la caissière qui arrive (ex. depuis son téléphone, en scannant le QR de la caisse) :
+    la caissière en poste — ou un responsable — confirme avec son identifiant + code PIN / mot de passe.
+    """
+    from apps.accounts.services import verify_credentials
+    session = SessionCaisse.objects.select_for_update().select_related('caisse', 'caissier').filter(
+        caisse=caisse, statut='ouverte').first()
+    if session is None:
+        raise BusinessError(f"{caisse.nom} n'a pas de session ouverte : ouvrez-la normalement.")
+    if session.caissier_id == entrant.id:
+        raise BusinessError('Cette caisse est déjà la vôtre.')
+    sortante = verify_credentials(sortante_payload, f'relève {caisse.nom}', session)
+    if sortante.id != session.caissier_id and not sortante.has_perm_code('caisse.valider_cloture'):
+        raise BusinessError(f'La relève doit être confirmée par {session.caissier} (caissière en poste) ou par un responsable.',
+                            status_code=403)
+    return _relais(session, sortante, entrant, especes_comptees, billetage, observations, 'telephone')
+
+
 @transaction.atomic
 def passer_relais(session, user, entrant_payload, especes_comptees, billetage=None, observations=''):
     """
@@ -158,14 +189,7 @@ def passer_relais(session, user, entrant_payload, especes_comptees, billetage=No
     if session.caissier_id != user.id and not user.has_perm_code('caisse.valider_cloture'):
         raise BusinessError('Seule la caissière en poste ou un responsable peut passer le relais.', status_code=403)
     entrant = verify_credentials(entrant_payload, f'relève {session.caisse.nom}', session)
-    _controle_entrant(session.caisse, entrant, session.caissier_id)
-    nouvelle = _nouvelle_session(session.caisse, entrant, especes_comptees, session)
-    fermer_session(session, user, especes_comptees, billetage, observations, mode='releve', session_suivante=nouvelle)
-    log_action('releve_caisse', 'ventes', nouvelle, niveau='warning', details={
-        'caisse': session.caisse.nom, 'sortante': str(session.caissier), 'entrante': str(entrant),
-        'session_sortante': session.reference, 'session_entrante': nouvelle.reference,
-        'especes_transmises': str(nouvelle.fond_initial), 'ecart': str(SessionCaisse.objects.get(pk=session.pk).ecart_especes)})
-    return nouvelle
+    return _relais(session, user, entrant, especes_comptees, billetage, observations, 'caisse')
 
 
 @transaction.atomic
@@ -671,6 +695,13 @@ def retour_marchandises(vente, user, lignes_retour, mode, motif, superviseur=Non
 # SCANNER MOBILE APPAIRÉ
 # ═══════════════════════════════════════════════════════════════════════════
 def creer_scan_session(user, caisse=None, contexte='caisse'):
+    # Un appairage encore valide pour cette caisse est réutilisé : le téléphone déjà relié reste relié
+    if caisse is not None:
+        existant = ScanSession.objects.filter(user=user, caisse=caisse, contexte=contexte, actif=True,
+                                              expires_at__gt=timezone.now()).order_by('-created_at').first()
+        if existant:
+            ScanSession.objects.filter(user=user, contexte=contexte, actif=True).exclude(pk=existant.pk).update(actif=False)
+            return existant
     ScanSession.objects.filter(user=user, contexte=contexte, actif=True).update(actif=False)
     alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
     while True:

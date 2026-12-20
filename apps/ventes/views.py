@@ -28,6 +28,7 @@ class SessionCaisseViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixi
                     'rapport': ['caisse.ouvrir', 'ventes.voir', 'caisse.valider_cloture'],
                     'pdf': ['caisse.ouvrir', 'ventes.voir', 'caisse.valider_cloture'],
                     'relais': ['caisse.ouvrir', 'caisse.valider_cloture'], 'reprendre': 'caisse.ouvrir',
+                    'prendre_relais': 'caisse.ouvrir',
                     'journal': ['caisse.ouvrir', 'ventes.voir', 'caisse.valider_cloture', 'audit.voir']}
     filterset_fields = {'statut': ['exact'], 'caisse': ['exact'], 'caissier': ['exact'], 'magasin': ['exact'],
                         'ouverture_at': ['date__gte', 'date__lte', 'date']}
@@ -81,6 +82,18 @@ class SessionCaisseViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixi
         s = services.passer_relais(self.get_object(), request.user, request.data.get('entrant'),
                                    request.data.get('especes_comptees') or 0, request.data.get('billetage'),
                                    request.data.get('observations', ''))
+        return Response(SessionCaisseSerializer(s).data, status=201)
+
+    @action(detail=False, methods=['post'])
+    def prendre_relais(self, request):
+        """Relève demandée par la caissière qui arrive ; la caissière en poste (ou un responsable) confirme."""
+        from apps.organisation.models import Caisse
+        caisse = Caisse.objects.filter(pk=request.data.get('caisse')).first()
+        if not caisse:
+            raise BusinessError('Sélectionnez une caisse.')
+        s = services.prendre_relais(caisse, request.user, request.data.get('sortante'),
+                                    request.data.get('especes_comptees') or 0, request.data.get('billetage'),
+                                    request.data.get('observations', ''))
         return Response(SessionCaisseSerializer(s).data, status=201)
 
     @action(detail=False, methods=['post'])
@@ -361,12 +374,15 @@ def scan_session_create(request):
     from apps.organisation.models import Caisse
     caisse = Caisse.objects.filter(pk=request.data.get('caisse')).first()
     s = services.creer_scan_session(request.user, caisse, request.data.get('contexte', 'caisse'))
-    return Response(_scan_session_data(s), status=201)
+    # « after » : la caisse ne rejoue pas les scans déjà reçus (appairage réutilisé)
+    return Response({**_scan_session_data(s), 'after': s.events.order_by('-id').values_list('id', flat=True).first() or 0},
+                    status=201)
 
 
 @api_view(['POST'])
 def scan_session_join(request):
     caisse_id = request.data.get('caisse')
+    autorisation = request.data.get('autorisation')
     if caisse_id:
         # QR code fixe collé sur la caisse : on retrouve l'appairage actif du poste
         qs = ScanSession.objects.filter(caisse_id=caisse_id, contexte='caisse', actif=True,
@@ -375,15 +391,27 @@ def scan_session_join(request):
         if not s:
             return Response({'detail': "Cette caisse n'est pas ouverte : ouvrez la session sur le poste de caisse, "
                                        "puis scannez de nouveau ce QR code."}, status=404)
-        if s.user_id != request.user.id and not user_can(request.user, 'ventes.autoriser'):
-            return Response({'detail': f'{s.caisse.nom} est tenue par {s.user} : connectez-vous sur le téléphone '
-                                       f'avec ce compte.'}, status=403)
     else:
         s = services.scan_session_active(request.data.get('code'))
     if not s:
         return Response({'detail': "Code d'appairage invalide ou expiré."}, status=404)
-    if s.user_id != request.user.id and not user_can(request.user, 'ventes.autoriser'):
-        return Response({'detail': "Connectez-vous sur le téléphone avec le compte du caissier."}, status=403)
+    if not _peut_scanner(s, request.user):
+        if not autorisation:
+            # Caisse tenue par une collègue : le téléphone propose d'aider, de prendre le relais ou de reprendre
+            return Response({'detail': f'{s.caisse.nom if s.caisse else "Cette caisse"} est tenue par {s.user}.',
+                             'code': 'caisse_tenue', 'caisse_id': s.caisse_id,
+                             'caisse': s.caisse.nom if s.caisse else None, 'caissier': str(s.user),
+                             'caissier_login': s.user.username}, status=403)
+        from apps.accounts.services import verify_credentials
+        qui = verify_credentials(autorisation, f'scanner pour {s.caisse.nom if s.caisse else s.code}', s)
+        if qui.id != s.user_id and not qui.has_perm_code('ventes.autoriser'):
+            return Response({'detail': f'Seule {s.user} (caissière en poste) ou un responsable peut vous autoriser.'},
+                            status=403)
+        s.invites = sorted(set(s.invites or []) | {request.user.id})
+        s.save(update_fields=['invites'])
+        log_action('appairage_scanner_tiers', 'ventes', s.caisse, niveau='warning', details={
+            'caisse': s.caisse.nom if s.caisse else '', 'caissier': str(s.user), 'aide': str(request.user),
+            'autorise_par': str(qui)})
     s.telephone_connecte_at = timezone.now()
     s.save(update_fields=['telephone_connecte_at'])
     log_action('appairage_scanner', 'ventes', details={'code': s.code})
@@ -395,7 +423,7 @@ def scan_session_push(request, code):
     s = services.scan_session_active(code)
     if not s:
         return Response({'detail': 'Appairage expiré : rescannez le QR de la caisse.'}, status=404)
-    if s.user_id != request.user.id and not user_can(request.user, 'ventes.autoriser'):
+    if not _peut_scanner(s, request.user):
         return Response({'detail': 'Non autorisé.'}, status=403)
     barcode = (request.data.get('code_barre') or '').strip()
     produit, q = find_by_code(barcode)
@@ -428,11 +456,15 @@ def scan_session_actives(request):
     return Response([_scan_session_data(s) for s in qs if s.caisse_id])
 
 
+def _peut_scanner(s, user):
+    return s.user_id == user.id or user.id in (s.invites or []) or user_can(user, 'ventes.autoriser')
+
+
 def _session_telephone(request, code):
     s = services.scan_session_active(code)
     if not s:
         return None, Response({'detail': 'Appairage expiré : reliez de nouveau le téléphone à la caisse.'}, status=404)
-    if s.user_id != request.user.id and not user_can(request.user, 'ventes.autoriser'):
+    if not _peut_scanner(s, request.user):
         return None, Response({'detail': 'Non autorisé.'}, status=403)
     return s, None
 
