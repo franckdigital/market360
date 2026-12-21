@@ -503,6 +503,14 @@ def checkout(data, user):
         if existante:
             return existante, True  # idempotence : jamais deux fois la même vente
     session = SessionCaisse.objects.select_related('caisse', 'magasin').filter(pk=data.get('session')).first()
+    if session and session.statut == 'ouverte' and not data.get('hors_ligne'):
+        from apps.organisation.models import Parametres
+        heure = Parametres.get().heure_fermeture_auto
+        if timezone.now() >= _fin_de_journee(session, heure):
+            # Écran resté ouvert après l'heure de fermeture : la session est fermée, aucune vente n'y est ajoutée
+            fermer_sessions_expirees()
+            raise BusinessError(f'Journée de caisse terminée : la caisse a été fermée automatiquement à {heure:%Hh%M}. '
+                                f'Ouvrez une nouvelle session pour continuer.', code='session_fermee')
     _session_utilisable(session, user)
     client = Client.objects.filter(pk=data.get('client'), actif=True).first() if data.get('client') else None
     points = int(data.get('points_utilises') or 0)
