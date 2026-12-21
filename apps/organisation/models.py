@@ -1,3 +1,4 @@
+import datetime
 from django.conf import settings
 from django.db import models
 
@@ -31,6 +32,16 @@ class Parametres(models.Model):
     # Contrôles
     remise_max_caissier_pct = models.DecimalField(max_digits=5, decimal_places=2, default=5)
     tolerance_ecart_caisse = models.PositiveIntegerField(default=500)
+    # Journée de caisse
+    heure_ouverture_caisse = models.TimeField(
+        "Heure d'ouverture des caisses", default=datetime.time(7, 30),
+        help_text="Aucune caisse ne peut être ouverte avant cette heure")
+    heure_fermeture_auto = models.TimeField(
+        'Heure de fermeture automatique', default=datetime.time(23, 59),
+        help_text="Les caisses restées ouvertes sont fermées automatiquement par le système")
+    fond_ouverture_zero = models.BooleanField(
+        'Ouverture avec un fond à 0', default=True,
+        help_text="La journée démarre toujours avec un fond de caisse à 0 FCFA")
     alerte_peremption_jours = models.PositiveIntegerField(default=30)
     autoriser_stock_negatif = models.BooleanField(default=True)
     # Annulation de vente : annulation directe par la caissière (sans responsable) pour les petits montants récents

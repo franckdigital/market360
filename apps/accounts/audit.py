@@ -9,7 +9,7 @@ def log_action(action, module, obj=None, details=None, niveau='info', user=None)
         user = request.user
     try:
         AuditLog.objects.create(
-            user=user,
+            user=user or None,  # user=False : action du système (pas d'attribution à la requête)
             action=action,
             module=module,
             objet_type=obj.__class__.__name__ if obj is not None else '',

@@ -15,7 +15,8 @@ class SessionCaisse(models.Model):
     STATUTS = [('ouverte', 'Ouverte'), ('fermee', 'Fermée — en attente de validation'),
                ('cloturee', 'Clôturée (définitive)')]
     MODES_FERMETURE = [('normale', 'Fermeture normale'), ('releve', 'Relève (passage à une autre caissière)'),
-                       ('reprise', 'Reprise par une autre caissière (caissière indisponible)')]
+                       ('reprise', 'Reprise par une autre caissière (caissière indisponible)'),
+                       ('auto', 'Fermeture automatique (caisse non fermée par la caissière)')]
     reference = models.CharField(max_length=30, unique=True)
     caisse = models.ForeignKey('organisation.Caisse', on_delete=models.PROTECT, related_name='sessions')
     magasin = models.ForeignKey('organisation.Magasin', on_delete=models.PROTECT, related_name='sessions_caisse')

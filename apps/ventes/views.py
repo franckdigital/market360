@@ -28,7 +28,7 @@ class SessionCaisseViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixi
                     'rapport': ['caisse.ouvrir', 'ventes.voir', 'caisse.valider_cloture'],
                     'pdf': ['caisse.ouvrir', 'ventes.voir', 'caisse.valider_cloture'],
                     'relais': ['caisse.ouvrir', 'caisse.valider_cloture'], 'reprendre': 'caisse.ouvrir',
-                    'prendre_relais': 'caisse.ouvrir',
+                    'prendre_relais': 'caisse.ouvrir', 'solde_veille': ['caisse.ouvrir', 'ventes.vendre'],
                     'journal': ['caisse.ouvrir', 'ventes.voir', 'caisse.valider_cloture', 'audit.voir']}
     filterset_fields = {'statut': ['exact'], 'caisse': ['exact'], 'caissier': ['exact'], 'magasin': ['exact'],
                         'ouverture_at': ['date__gte', 'date__lte', 'date']}
@@ -38,6 +38,10 @@ class SessionCaisseViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixi
                      ('fond_initial', 'Fond'), ('especes_theoriques', 'Espèces théoriques'),
                      ('especes_comptees', 'Espèces comptées'), ('ecart_especes', 'Écart')]
     export_title = 'Sessions de caisse'
+
+    def list(self, request, *args, **kwargs):
+        services.fermer_sessions_expirees()
+        return super().list(request, *args, **kwargs)
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -60,9 +64,22 @@ class SessionCaisseViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixi
 
     @action(detail=False)
     def courante(self, request):
+        services.fermer_sessions_expirees()
         s = SessionCaisse.objects.select_related('caisse', 'magasin').filter(caissier=request.user,
                                                                              statut='ouverte').first()
         return Response(SessionCaisseSerializer(s).data if s else None)
+
+    @action(detail=False)
+    def solde_veille(self, request):
+        """Solde de la veille (dernière journée travaillée) du caissier connecté + horaires de la journée de caisse."""
+        from apps.organisation.models import Parametres
+        services.fermer_sessions_expirees()
+        par = Parametres.get()
+        return Response({'solde': services.solde_veille(request.user),
+                         'heure_ouverture': par.heure_ouverture_caisse.strftime('%H:%M'),
+                         'heure_fermeture_auto': par.heure_fermeture_auto.strftime('%H:%M'),
+                         'fond_ouverture_zero': par.fond_ouverture_zero,
+                         'ouverture_possible': timezone.localtime().time() >= par.heure_ouverture_caisse})
 
     @action(detail=True)
     def rapport(self, request, pk=None):
@@ -128,7 +145,8 @@ class SessionCaisseViewSet(MagasinScopedMixin, ExportMixin, mixins.ListModelMixi
 
     @action(detail=True, methods=['post'])
     def valider_cloture(self, request, pk=None):
-        s = services.valider_cloture(self.get_object(), request.user, request.data.get('observations', ''))
+        s = services.valider_cloture(self.get_object(), request.user, request.data.get('observations', ''),
+                                     request.data.get('especes_comptees'), request.data.get('billetage'))
         return Response(SessionCaisseSerializer(s).data)
 
     @action(detail=True)

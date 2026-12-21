@@ -32,8 +32,19 @@ MODES_LABELS = {'especes': 'Espèces', 'orange_money': 'Orange Money', 'mtn_momo
 # ═══════════════════════════════════════════════════════════════════════════
 @transaction.atomic
 def ouvrir_session(caisse, user, fond_initial=None):
+    from apps.organisation.models import Parametres
     if not caisse.actif:
         raise BusinessError('Cette caisse est désactivée.')
+    fermer_sessions_expirees()
+    par = Parametres.get()
+    maintenant = timezone.localtime()
+    if maintenant.time() < par.heure_ouverture_caisse:
+        raise BusinessError(f"Les caisses ouvrent à {par.heure_ouverture_caisse:%Hh%M}. "
+                            f"Réessayez à partir de {par.heure_ouverture_caisse:%Hh%M}.")
+    if maintenant.time() >= par.heure_fermeture_auto:
+        raise BusinessError(f"La journée de caisse est terminée (fermeture à {par.heure_fermeture_auto:%Hh%M}).")
+    if par.fond_ouverture_zero:
+        fond_initial = 0
     if SessionCaisse.objects.select_for_update().filter(caisse=caisse, statut='ouverte').exists():
         raise BusinessError(f'{caisse.nom} est déjà ouverte par un autre caissier.')
     existante = SessionCaisse.objects.filter(caissier=user, statut='ouverte').first()
@@ -102,7 +113,7 @@ def fermer_session(session, user, especes_comptees, billetage=None, observations
     if session_suivante is not None:
         # Relève / reprise : les paiements Mobile Money en cours suivent la caisse
         attentes.update(session=session_suivante)
-    elif attentes.exists():
+    elif attentes.exists() and mode != 'auto':
         raise BusinessError('Des paiements Mobile Money sont encore en attente : finalisez-les ou annulez-les.')
     session.mode_fermeture = mode
     session.fermee_par = user
@@ -124,6 +135,89 @@ def fermer_session(session, user, especes_comptees, billetage=None, observations
                details={'especes_comptees': str(session.especes_comptees), 'ecart': str(session.ecart_especes),
                         'mode': mode, 'caissier': str(session.caissier), 'fermee_par': str(user)})
     return session
+
+
+def _fin_de_journee(session, heure):
+    """Instant de fermeture automatique de la journée où la session a été ouverte."""
+    from datetime import datetime
+    jour = timezone.localtime(session.ouverture_at).date()
+    fin = timezone.make_aware(datetime.combine(jour, heure), timezone.get_current_timezone())
+    return max(fin, session.ouverture_at)
+
+
+def fermer_sessions_expirees():
+    """Ferme les sessions restées ouvertes après l'heure de fermeture automatique (23h59 par défaut).
+
+    Appelée par la tâche planifiée « fermer_caisses » et, par sécurité, à chaque ouverture / consultation
+    de caisse : une caisse oubliée la veille est donc toujours fermée, même si la tâche n'a pas tourné.
+    Les espèces n'ayant pas été comptées, la session attend le comptage du responsable à la validation.
+    """
+    from apps.organisation.models import Parametres
+    heure = Parametres.get().heure_fermeture_auto
+    maintenant = timezone.now()
+    fermees = []
+    for s in SessionCaisse.objects.filter(statut='ouverte').select_related('caisse', 'caissier'):
+        fin = _fin_de_journee(s, heure)
+        if maintenant < fin:
+            continue
+        with transaction.atomic():
+            s = SessionCaisse.objects.select_for_update().get(pk=s.pk)
+            if s.statut != 'ouverte':
+                continue
+            s.mode_fermeture = 'auto'
+            s.fermee_par = None
+            s.statut = 'fermee'
+            s.fermeture_at = fin
+            s.especes_comptees = None
+            s.observations = (f'Fermeture automatique à {timezone.localtime(fin):%Hh%M} : '
+                              f'la caisse n\'a pas été fermée par {s.caissier}. Espèces à compter par le responsable.')
+            r = rapport_session(s)
+            s.especes_theoriques = money(r['especes_theoriques'])
+            s.ecart_especes = None
+            s.rapport = r
+            s.save()
+            log_action('fermeture_auto_caisse', 'ventes', s, niveau='warning', user=False,
+                       details={'caisse': s.caisse.nom, 'caissier': str(s.caissier), 'fermee_par': 'Système',
+                                'fermeture_at': fin.isoformat(), 'especes_theoriques': str(s.especes_theoriques)})
+            fermees.append(s)
+    return fermees
+
+
+def solde_veille(caissier):
+    """Solde de la dernière journée travaillée (avant aujourd'hui) d'un caissier, toutes caisses confondues."""
+    aujourdhui = timezone.localdate()
+    derniere = (SessionCaisse.objects.filter(caissier=caissier, ouverture_at__date__lt=aujourdhui)
+                .order_by('-ouverture_at').first())
+    if not derniere:
+        return None
+    jour = timezone.localtime(derniere.ouverture_at).date()
+    sessions = list(SessionCaisse.objects.filter(caissier=caissier, ouverture_at__date=jour)
+                    .select_related('caisse', 'caissier').order_by('ouverture_at'))
+    tot = {k: 0.0 for k in ('ventes_nettes', 'total_especes', 'total_mobile_money', 'total_carte',
+                            'especes_theoriques')}
+    nb_ventes, comptees, ecart, detail = 0, 0.0, 0.0, []
+    a_compter = False
+    for s in sessions:
+        r = s.rapport if s.statut != 'ouverte' and s.rapport else rapport_session(s)
+        for k in tot:
+            tot[k] += float(r.get(k) or 0)
+        nb_ventes += r.get('nb_ventes') or 0
+        if s.especes_comptees is None:
+            a_compter = True
+        else:
+            comptees += float(s.especes_comptees)
+            ecart += float(s.ecart_especes or 0)
+        detail.append({'id': s.pk, 'reference': s.reference, 'caisse': s.caisse.nom, 'statut': s.statut,
+                       'statut_display': s.get_statut_display(), 'mode_fermeture': s.mode_fermeture,
+                       'ouverture_at': s.ouverture_at.isoformat(),
+                       'fermeture_at': s.fermeture_at.isoformat() if s.fermeture_at else None,
+                       'ventes_nettes': r.get('ventes_nettes') or 0,
+                       'especes_comptees': float(s.especes_comptees) if s.especes_comptees is not None else None,
+                       'ecart_especes': float(s.ecart_especes) if s.ecart_especes is not None else None})
+    return {'date': jour.isoformat(), 'nb_sessions': len(sessions), 'nb_ventes': nb_ventes, **tot,
+            'especes_comptees': None if a_compter and not comptees else comptees,
+            'ecart_especes': ecart, 'especes_a_compter': a_compter,
+            'fermeture_auto': any(s.mode_fermeture == 'auto' for s in sessions), 'sessions': detail}
 
 
 def _controle_entrant(caisse, entrant, sortant_id):
@@ -229,13 +323,22 @@ def reprendre_caisse(caisse, user, superviseur, especes_comptees, billetage=None
 
 
 @transaction.atomic
-def valider_cloture(session, user, observations=''):
+def valider_cloture(session, user, observations='', especes_comptees=None, billetage=None):
     """Clôture définitive par le responsable + transmission à la trésorerie (mouvements distincts des ventes)."""
     from apps.tresorerie.services import compte_par_defaut, enregistrer_mouvement
     session = SessionCaisse.objects.select_for_update().get(pk=session.pk)
     if session.statut != 'fermee':
         raise BusinessError('La session doit être fermée par le caissier avant validation.')
     r = session.rapport or rapport_session(session)
+    if session.especes_comptees is None:
+        # Fermeture automatique : le responsable compte le tiroir au moment de la validation
+        if especes_comptees in (None, ''):
+            raise BusinessError("Caisse fermée automatiquement : saisissez les espèces comptées dans le tiroir.")
+        session.especes_comptees = money(especes_comptees)
+        session.billetage = billetage or {}
+        session.ecart_especes = session.especes_comptees - dec(session.especes_theoriques or 0)
+        r = dict(r, especes_comptees=float(session.especes_comptees), ecart_especes=float(session.ecart_especes))
+        session.rapport = r
     session.statut = 'cloturee'
     session.cloture_validee_par = user
     session.cloturee_at = timezone.now()
